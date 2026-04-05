@@ -19,6 +19,29 @@ from functools import partial
 import open3d as o3d
 import trimesh
 
+
+def _to_open3d_mesh(mesh):
+    if isinstance(mesh, o3d.geometry.TriangleMesh):
+        return mesh
+
+    # Older trimesh versions expose this convenience property.
+    if hasattr(mesh, "as_open3d"):
+        return mesh.as_open3d
+
+    if isinstance(mesh, trimesh.Trimesh):
+        mesh_o3d = o3d.geometry.TriangleMesh()
+        vertices = np.array(mesh.vertices, dtype=np.float64, copy=True)
+        faces = np.array(mesh.faces, dtype=np.int32, copy=True)
+        mesh_o3d.vertices = o3d.utility.Vector3dVector(vertices)
+        mesh_o3d.triangles = o3d.utility.Vector3iVector(faces)
+        if getattr(mesh, "vertex_normals", None) is not None and len(mesh.vertex_normals) == len(mesh.vertices):
+            normals = np.array(mesh.vertex_normals, dtype=np.float64, copy=True)
+            mesh_o3d.vertex_normals = o3d.utility.Vector3dVector(normals)
+        return mesh_o3d
+
+    raise TypeError(f"Unsupported mesh type for Open3D conversion: {type(mesh)}")
+
+
 def post_process_mesh(mesh, cluster_to_keep=1000):
     """
     Post-process a mesh to filter out floaters and disconnected parts
@@ -272,7 +295,7 @@ class GaussianExtractor(object):
         
         # coloring the mesh
         torch.cuda.empty_cache()
-        mesh = mesh.as_open3d
+        mesh = _to_open3d_mesh(mesh)
         print("texturing mesh ... ")
         _, rgbs = compute_unbounded_tsdf(torch.tensor(np.asarray(mesh.vertices)).float().cuda(), inv_contraction=None, voxel_size=voxel_size, return_rgb=True)
         mesh.vertex_colors = o3d.utility.Vector3dVector(rgbs.cpu().numpy())

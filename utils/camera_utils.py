@@ -13,8 +13,41 @@ from scene.cameras import Camera
 import numpy as np
 from utils.general_utils import PILtoTorch
 from utils.graphics_utils import fov2focal
+import torch
+import torch.nn.functional as F
 
 WARNED = False
+
+def _load_depth_tensor(depth_path, resolution):
+    if not depth_path:
+        return None
+    ext = depth_path.lower().rsplit(".", 1)[-1]
+    depth_np = None
+    if ext == "npy":
+        depth_np = np.load(depth_path)
+    elif ext == "npz":
+        z = np.load(depth_path)
+        if "depth" in z:
+            depth_np = z["depth"]
+        elif len(z.files) > 0:
+            depth_np = z[z.files[0]]
+    else:
+        from PIL import Image
+        depth_np = np.array(Image.open(depth_path))
+
+    if depth_np is None:
+        return None
+    if depth_np.ndim == 3:
+        depth_np = depth_np[..., 0]
+    depth = torch.from_numpy(depth_np.astype(np.float32))
+    if depth.ndim != 2:
+        return None
+    depth = depth.unsqueeze(0).unsqueeze(0)
+    target_h, target_w = resolution[1], resolution[0]
+    if depth.shape[-2:] != (target_h, target_w):
+        depth = F.interpolate(depth, size=(target_h, target_w), mode="nearest")
+    return depth.squeeze(0)
+
 
 def loadCam(args, id, cam_info, resolution_scale):
     orig_w, orig_h = cam_info.image.size
@@ -39,7 +72,6 @@ def loadCam(args, id, cam_info, resolution_scale):
         resolution = (int(orig_w / scale), int(orig_h / scale))
 
     if len(cam_info.image.split()) > 3:
-        import torch
         resized_image_rgb = torch.cat([PILtoTorch(im, resolution) for im in cam_info.image.split()[:3]], dim=0)
         loaded_mask = PILtoTorch(cam_info.image.split()[3], resolution)
         gt_image = resized_image_rgb
@@ -48,9 +80,13 @@ def loadCam(args, id, cam_info, resolution_scale):
         loaded_mask = None
         gt_image = resized_image_rgb
 
+    loaded_depth = _load_depth_tensor(cam_info.depth_path, resolution)
+    if loaded_depth is not None and args.depth_scale != 1.0:
+        loaded_depth = loaded_depth * float(args.depth_scale)
+
     return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 
                   FoVx=cam_info.FovX, FoVy=cam_info.FovY, 
-                  image=gt_image, gt_alpha_mask=loaded_mask,
+                  image=gt_image, gt_alpha_mask=loaded_mask, gt_depth=loaded_depth,
                   image_name=cam_info.image_name, uid=id, data_device=args.data_device)
 
 def cameraList_from_camInfos(cam_infos, resolution_scale, args):

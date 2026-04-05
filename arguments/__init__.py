@@ -50,6 +50,8 @@ class ModelParams(ParamGroup):
         self._source_path = ""
         self._model_path = ""
         self._images = "images"
+        self.depth_dir = ""
+        self.depth_scale = 1.0
         self._resolution = -1
         self._white_background = False
         self.data_device = "cuda"
@@ -86,6 +88,21 @@ class OptimizationParams(ParamGroup):
         self.lambda_dist = 0.0
         self.lambda_normal = 0.05
         self.opacity_cull = 0.05
+        self.lambda_alpha_l1 = 0.0
+        self.lambda_alpha_bg = 0.0
+        self.lambda_alpha_fg = 0.0
+        self.lambda_depth_smooth = 0.0
+        self.lambda_depth = 0.0
+        self.depth_min = 0.0
+        self.depth_max = 0.0
+        self.lambda_opacity_sparse = 0.0
+        self.lambda_chamfer = 0.0
+        self.chamfer_anchor_ply = ""
+        self.chamfer_anchor_max_points = 200000
+        self.chamfer_sample_gaussians = 2048
+        self.chamfer_sample_anchors = 4096
+        self.chamfer_interval = 10
+        self.chamfer_auto_from_source = False
 
         self.densification_interval = 100
         self.opacity_reset_interval = 3000

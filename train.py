@@ -12,6 +12,7 @@
 import os
 import torch
 from random import randint
+import numpy as np
 from utils.loss_utils import l1_loss, ssim
 from gaussian_renderer import render, network_gui
 import sys
@@ -22,11 +23,80 @@ from tqdm import tqdm
 from utils.image_utils import psnr, render_net_image
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from plyfile import PlyData
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
+
+def _compose_with_mask(rgb, alpha_mask, background_rgb):
+    if alpha_mask is None:
+        return rgb
+    if alpha_mask.dim() == 2:
+        alpha_mask = alpha_mask.unsqueeze(0)
+    alpha_mask = alpha_mask.to(device=rgb.device, dtype=rgb.dtype)
+    bg = background_rgb[:, None, None].to(device=rgb.device, dtype=rgb.dtype)
+    return alpha_mask * rgb + (1.0 - alpha_mask) * bg
+
+def _masked_depth_tv(depth_map, alpha_mask):
+    if alpha_mask is None:
+        return depth_map.new_tensor(0.0)
+    if alpha_mask.dim() == 2:
+        alpha_mask = alpha_mask.unsqueeze(0)
+    alpha_mask = alpha_mask.to(device=depth_map.device, dtype=depth_map.dtype).clamp(0.0, 1.0)
+    dx = torch.abs(depth_map[:, :, 1:] - depth_map[:, :, :-1])
+    dy = torch.abs(depth_map[:, 1:, :] - depth_map[:, :-1, :])
+    mx = alpha_mask[:, :, 1:] * alpha_mask[:, :, :-1]
+    my = alpha_mask[:, 1:, :] * alpha_mask[:, :-1, :]
+    loss_x = (dx * mx).sum() / (mx.sum() + 1e-6)
+    loss_y = (dy * my).sum() / (my.sum() + 1e-6)
+    return loss_x + loss_y
+
+def _depth_l1_loss(pred_depth, gt_depth, alpha_mask=None, depth_min=0.0, depth_max=0.0):
+    valid = torch.isfinite(gt_depth) & torch.isfinite(pred_depth)
+    valid = valid & (gt_depth > 0.0)
+    if depth_min > 0.0:
+        valid = valid & (gt_depth >= depth_min)
+    if depth_max > 0.0:
+        valid = valid & (gt_depth <= depth_max)
+    if alpha_mask is not None:
+        if alpha_mask.dim() == 2:
+            alpha_mask = alpha_mask.unsqueeze(0)
+        valid = valid & (alpha_mask > 0.5)
+    if valid.any():
+        return torch.abs(pred_depth[valid] - gt_depth[valid]).mean()
+    return pred_depth.new_tensor(0.0)
+
+def _load_anchor_points(anchor_ply_path, max_points):
+    if not anchor_ply_path:
+        return None
+    if not os.path.exists(anchor_ply_path):
+        print(f"[WARN] Chamfer anchor ply not found: {anchor_ply_path}")
+        return None
+    plydata = PlyData.read(anchor_ply_path)
+    vertex = plydata["vertex"]
+    xyz = np.stack(
+        [np.asarray(vertex["x"]), np.asarray(vertex["y"]), np.asarray(vertex["z"])],
+        axis=1,
+    ).astype(np.float32)
+    if max_points > 0 and xyz.shape[0] > max_points:
+        ids = np.random.choice(xyz.shape[0], size=max_points, replace=False)
+        xyz = xyz[ids]
+    print(f"[INFO] Loaded chamfer anchor points: {xyz.shape[0]} from {anchor_ply_path}")
+    return torch.from_numpy(xyz).cuda()
+
+def _sampled_chamfer(xyz_a, xyz_b, sample_a, sample_b):
+    if xyz_a.shape[0] == 0 or xyz_b.shape[0] == 0:
+        return xyz_a.new_tensor(0.0)
+    if sample_a > 0 and xyz_a.shape[0] > sample_a:
+        ids_a = torch.randint(0, xyz_a.shape[0], (sample_a,), device=xyz_a.device)
+        xyz_a = xyz_a[ids_a]
+    if sample_b > 0 and xyz_b.shape[0] > sample_b:
+        ids_b = torch.randint(0, xyz_b.shape[0], (sample_b,), device=xyz_b.device)
+        xyz_b = xyz_b[ids_b]
+    d = torch.cdist(xyz_a, xyz_b, p=2)
+    return d.min(dim=1).values.mean() + d.min(dim=0).values.mean()
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint):
     first_iter = 0
@@ -40,6 +110,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+    chamfer_anchor = None
+    if opt.lambda_chamfer > 0:
+        anchor_ply = opt.chamfer_anchor_ply
+        if not anchor_ply and opt.chamfer_auto_from_source:
+            candidates = [
+                os.path.join(dataset.source_path, "points3d.ply"),
+                os.path.join(dataset.source_path, "sparse/0/points3D.ply"),
+            ]
+            for c in candidates:
+                if os.path.exists(c):
+                    anchor_ply = c
+                    break
+        chamfer_anchor = _load_anchor_points(anchor_ply, opt.chamfer_anchor_max_points)
+        if chamfer_anchor is None:
+            print("[WARN] Chamfer enabled but no valid anchor point cloud; chamfer loss will be skipped.")
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
@@ -48,6 +133,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_loss_for_log = 0.0
     ema_dist_for_log = 0.0
     ema_normal_for_log = 0.0
+    ema_alpha_for_log = 0.0
+    ema_chamfer_for_log = 0.0
+    ema_depth_for_log = 0.0
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -70,8 +158,58 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
         
         gt_image = viewpoint_cam.original_image.cuda()
-        Ll1 = l1_loss(image, gt_image)
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+        gt_alpha_mask = viewpoint_cam.gt_alpha_mask.cuda() if viewpoint_cam.gt_alpha_mask is not None else None
+        image_loss = _compose_with_mask(image, gt_alpha_mask, background)
+        gt_loss = _compose_with_mask(gt_image, gt_alpha_mask, background)
+        Ll1 = l1_loss(image_loss, gt_loss)
+        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image_loss, gt_loss))
+
+        alpha_loss = image.new_tensor(0.0)
+        if gt_alpha_mask is not None and "rend_alpha" in render_pkg:
+            pred_alpha = torch.clamp(render_pkg["rend_alpha"], 0.0, 1.0)
+            alpha_l1 = torch.abs(pred_alpha - gt_alpha_mask).mean()
+            alpha_bg = (pred_alpha * (1.0 - gt_alpha_mask)).mean()
+            alpha_fg = ((1.0 - pred_alpha) * gt_alpha_mask).mean()
+            alpha_loss = (
+                opt.lambda_alpha_l1 * alpha_l1
+                + opt.lambda_alpha_bg * alpha_bg
+                + opt.lambda_alpha_fg * alpha_fg
+            )
+
+        depth_smooth_loss = image.new_tensor(0.0)
+        if opt.lambda_depth_smooth > 0 and "surf_depth" in render_pkg and gt_alpha_mask is not None:
+            depth_smooth_loss = opt.lambda_depth_smooth * _masked_depth_tv(render_pkg["surf_depth"], gt_alpha_mask)
+
+        depth_loss = image.new_tensor(0.0)
+        if opt.lambda_depth > 0 and "surf_depth" in render_pkg and viewpoint_cam.gt_depth is not None:
+            gt_depth = viewpoint_cam.gt_depth.cuda()
+            if gt_depth.dim() == 2:
+                gt_depth = gt_depth.unsqueeze(0)
+            depth_loss = opt.lambda_depth * _depth_l1_loss(
+                render_pkg["surf_depth"],
+                gt_depth,
+                gt_alpha_mask,
+                opt.depth_min,
+                opt.depth_max,
+            )
+
+        opacity_sparse_loss = image.new_tensor(0.0)
+        if opt.lambda_opacity_sparse > 0:
+            opacity_sparse_loss = opt.lambda_opacity_sparse * gaussians.get_opacity.mean()
+
+        chamfer_loss = image.new_tensor(0.0)
+        if (
+            opt.lambda_chamfer > 0
+            and chamfer_anchor is not None
+            and iteration % max(1, opt.chamfer_interval) == 0
+        ):
+            chamfer_val = _sampled_chamfer(
+                gaussians.get_xyz,
+                chamfer_anchor,
+                opt.chamfer_sample_gaussians,
+                opt.chamfer_sample_anchors,
+            )
+            chamfer_loss = opt.lambda_chamfer * chamfer_val
         
         # regularization
         lambda_normal = opt.lambda_normal if iteration > 7000 else 0.0
@@ -85,7 +223,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         dist_loss = lambda_dist * (rend_dist).mean()
 
         # loss
-        total_loss = loss + dist_loss + normal_loss
+        total_loss = (
+            loss
+            + dist_loss
+            + normal_loss
+            + alpha_loss
+            + depth_smooth_loss
+            + depth_loss
+            + opacity_sparse_loss
+            + chamfer_loss
+        )
         
         total_loss.backward()
 
@@ -96,6 +243,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
             ema_dist_for_log = 0.4 * dist_loss.item() + 0.6 * ema_dist_for_log
             ema_normal_for_log = 0.4 * normal_loss.item() + 0.6 * ema_normal_for_log
+            ema_alpha_for_log = 0.4 * alpha_loss.item() + 0.6 * ema_alpha_for_log
+            ema_chamfer_for_log = 0.4 * chamfer_loss.item() + 0.6 * ema_chamfer_for_log
+            ema_depth_for_log = 0.4 * depth_loss.item() + 0.6 * ema_depth_for_log
 
 
             if iteration % 10 == 0:
@@ -103,6 +253,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     "Loss": f"{ema_loss_for_log:.{5}f}",
                     "distort": f"{ema_dist_for_log:.{5}f}",
                     "normal": f"{ema_normal_for_log:.{5}f}",
+                    "alpha": f"{ema_alpha_for_log:.{5}f}",
+                    "depth": f"{ema_depth_for_log:.{5}f}",
+                    "chamfer": f"{ema_chamfer_for_log:.{5}f}",
                     "Points": f"{len(gaussians.get_xyz)}"
                 }
                 progress_bar.set_postfix(loss_dict)
@@ -115,8 +268,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if tb_writer is not None:
                 tb_writer.add_scalar('train_loss_patches/dist_loss', ema_dist_for_log, iteration)
                 tb_writer.add_scalar('train_loss_patches/normal_loss', ema_normal_for_log, iteration)
+                tb_writer.add_scalar('train_loss_patches/alpha_loss', ema_alpha_for_log, iteration)
+                tb_writer.add_scalar('train_loss_patches/depth_loss', ema_depth_for_log, iteration)
+                tb_writer.add_scalar('train_loss_patches/chamfer_loss', ema_chamfer_for_log, iteration)
 
-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
+            training_report(tb_writer, iteration, Ll1, total_loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
@@ -237,8 +393,11 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                         if iteration == testing_iterations[0]:
                             tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
 
-                    l1_test += l1_loss(image, gt_image).mean().double()
-                    psnr_test += psnr(image, gt_image).mean().double()
+                    gt_alpha_mask = viewpoint.gt_alpha_mask.to("cuda") if viewpoint.gt_alpha_mask is not None else None
+                    image_eval = _compose_with_mask(image, gt_alpha_mask, renderArgs[1])
+                    gt_eval = _compose_with_mask(gt_image, gt_alpha_mask, renderArgs[1])
+                    l1_test += l1_loss(image_eval, gt_eval).mean().double()
+                    psnr_test += psnr(image_eval, gt_eval).mean().double()
 
                 psnr_test /= len(config['cameras'])
                 l1_test /= len(config['cameras'])

@@ -162,16 +162,19 @@ def create_rotation_matrix_from_direction_vector_batch(direction_vectors):
 
 def colormap(img, cmap='jet'):
     import matplotlib.pyplot as plt
-    W, H = img.shape[:2]
-    dpi = 300
-    fig, ax = plt.subplots(1, figsize=(H/dpi, W/dpi), dpi=dpi)
-    im = ax.imshow(img, cmap=cmap)
-    ax.set_axis_off()
-    fig.colorbar(im, ax=ax)
-    fig.tight_layout()
-    fig.canvas.draw()
-    data = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-    data = data.reshape(fig.canvas.get_width_height()[::-1] + (3,))
-    img = torch.from_numpy(data / 255.).float().permute(2,0,1)
-    plt.close()
-    return img
+
+    data = np.asarray(img, dtype=np.float32)
+    if data.ndim == 3:
+        data = data[..., 0]
+    data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+
+    vmin = float(data.min()) if data.size > 0 else 0.0
+    vmax = float(data.max()) if data.size > 0 else 1.0
+    if vmax <= vmin:
+        norm = np.zeros_like(data, dtype=np.float32)
+    else:
+        norm = (data - vmin) / (vmax - vmin)
+
+    rgba = plt.get_cmap(cmap)(np.clip(norm, 0.0, 1.0))
+    rgb = rgba[..., :3].astype(np.float32)
+    return torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
